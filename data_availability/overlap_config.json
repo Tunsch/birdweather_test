@@ -1,0 +1,10 @@
+{
+  "years": [2024, 2025, 2026],
+  "breed_months": [3, 4, 5, 6],
+  "fire_months": [7, 8, 9, 10],
+  "required_vars": ["aqi", "eco2", "tvoc"],
+  "min_year_avail": 90.0,
+  "min_years": 2,
+  "max_dist_km": 50.0,
+  "min_checked_days": 15
+}
