@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Räumliches und zeitliches Matching zwischen vorselektierten BirdWeather-PUC-Stationen
-(aqi, eco2, tvoc) und AirNow-Referenzstationen (PM2.5, PM10, OZONE) in CONUS.
+(aqi, eco2, tvoc, detections) und AirNow-Referenzstationen (PM2.5, PM10, OZONE) in CONUS.
 """
 import argparse
 from pathlib import Path
@@ -9,9 +9,17 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def resolve_input_path(path: Path) -> Path:
+    if path.exists():
+        return path
+    candidate = SCRIPT_DIR / path
+    return candidate if candidate.exists() else path
+
 
 def haversine_matrix_km(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: np.ndarray) -> np.ndarray:
-    """Berechnet die paarweise Haversine-Distanz in km (Shape: [len(lat1), len(lat2)])."""
     r_earth_km = 6371.0088
     phi1 = np.radians(lat1)[:, None]
     phi2 = np.radians(lat2)[None, :]
@@ -29,7 +37,6 @@ def prepare_puc_table(puc_csv: Path, min_avail_pct: float) -> pd.DataFrame:
     df["first_dt"] = pd.to_datetime(df["first_seen"], errors="coerce", utc=True)
     df["last_dt"] = pd.to_datetime(df["last_seen"], errors="coerce", utc=True)
 
-    # Verfügbarkeit je PUC-Variable pivotieren
     piv_avail = df.pivot_table(
         index="id", columns="sensor", values="availability_active_span_pct", aggfunc="max"
     ).fillna(0.0)
@@ -51,7 +58,7 @@ def prepare_puc_table(puc_csv: Path, min_avail_pct: float) -> pd.DataFrame:
         )
     )
 
-    for var in ["aqi", "eco2", "tvoc"]:
+    for var in ["aqi", "eco2", "tvoc", "detections"]:
         meta[f"puc_{var}_avail_pct"] = meta["id"].map(piv_avail[var] if var in piv_avail else {}).fillna(0.0)
         meta[f"puc_{var}_fire_pct"] = meta["id"].map(piv_fire[var] if var in piv_fire else {}).fillna(0.0)
 
@@ -67,7 +74,6 @@ def prepare_airnow_table(airnow_csv: Path, min_avail_pct: float) -> pd.DataFrame
     df["first_dt"] = pd.to_datetime(df["first_seen_utc"], errors="coerce", utc=True)
     df["last_dt"] = pd.to_datetime(df["last_seen_utc"], errors="coerce", utc=True)
 
-    # Nur Parameter behalten, die die Mindestverfügbarkeit erfüllen
     df_qual = df[df["availability_active_span_pct"] >= min_avail_pct].copy()
     if df_qual.empty:
         return pd.DataFrame()
@@ -121,8 +127,18 @@ def main():
                     help="Mindestverfügbarkeit (%%) der AirNow-Station (Standard: 50.0)")
     ap.add_argument("--min-overlap-days", type=int, default=14,
                     help="Mindestüberlappung der aktiven Betriebszeiträume in Tagen (Standard: 14)")
-    ap.add_argument("--out", type=Path, default=Path("matched_stations"), help="Ausgabeordner")
+    ap.add_argument("--out", type=Path, default=SCRIPT_DIR / "matched_stations", help="Ausgabeordner")
     args = ap.parse_args()
+
+    args.puc_summary = resolve_input_path(args.puc_summary)
+    args.airnow_summary = resolve_input_path(args.airnow_summary)
+
+    for label, p, script_hint in [
+        ("BirdWeather Summary", args.puc_summary, "birdweather_check_conus.py"),
+        ("AirNow Summary", args.airnow_summary, "airnow_check_conus.py"),
+    ]:
+        if not p.exists():
+            raise SystemExit(f"{label} nicht gefunden unter: {p}\nBitte zuerst '{script_hint}' ausführen.")
 
     puc = prepare_puc_table(args.puc_summary, args.min_puc_avail)
     airnow = prepare_airnow_table(args.airnow_summary, args.min_airnow_avail)
@@ -159,7 +175,6 @@ def main():
         if not valid_cands:
             continue
 
-        # Nächste Station je Schadstoff bestimmen
         nearest_pm25_id = next((airnow.iloc[j]["StationID"] for j, *_ in valid_cands if airnow.iloc[j]["airnow_pm25_avail_pct"] > 0), None)
         nearest_pm10_id = next((airnow.iloc[j]["StationID"] for j, *_ in valid_cands if airnow.iloc[j]["airnow_pm10_avail_pct"] > 0), None)
         nearest_ozone_id = next((airnow.iloc[j]["StationID"] for j, *_ in valid_cands if airnow.iloc[j]["airnow_ozone_avail_pct"] > 0), None)
@@ -175,6 +190,7 @@ def main():
                 "puc_aqi_avail_pct": p_row["puc_aqi_avail_pct"],
                 "puc_eco2_avail_pct": p_row["puc_eco2_avail_pct"],
                 "puc_tvoc_avail_pct": p_row["puc_tvoc_avail_pct"],
+                "puc_detections_avail_pct": p_row["puc_detections_avail_pct"],
                 "puc_aqi_fire_pct": p_row["puc_aqi_fire_pct"],
                 "neighbor_rank": rank,
                 "distance_km": round(d_km, 2),
@@ -195,7 +211,6 @@ def main():
                 "is_nearest_ozone": a_row["StationID"] == nearest_ozone_id,
             })
 
-        # Kompakte Best-Pair-Zeile pro PUC-Station
         j0, d0, ov_s0, ov_e0, ov_d0 = valid_cands[0]
         a0 = airnow.iloc[j0]
         pm25_hit = next(((airnow.iloc[j], d) for j, d, *_ in valid_cands if airnow.iloc[j]["airnow_pm25_avail_pct"] > 0), (None, None))
@@ -211,6 +226,7 @@ def main():
             "puc_aqi_avail_pct": p_row["puc_aqi_avail_pct"],
             "puc_eco2_avail_pct": p_row["puc_eco2_avail_pct"],
             "puc_tvoc_avail_pct": p_row["puc_tvoc_avail_pct"],
+            "puc_detections_avail_pct": p_row["puc_detections_avail_pct"],
             "nearest_airnow_id": a0["StationID"],
             "nearest_airnow_name": a0["airnow_name"],
             "nearest_dist_km": round(d0, 2),
@@ -237,11 +253,39 @@ def main():
     df_pairs.to_csv(pairs_path, index=False)
     df_best.to_csv(best_path, index=False)
 
+    # Regionale Cluster-BBOXen (1°-Raster + 0.3° Puffer) über df_pairs (inkl. aller Nachbarn)
+    df_best["grid_lat"] = df_best["puc_lat"].round(0)
+    df_best["grid_lon"] = df_best["puc_lon"].round(0)
+
+    clusters = []
+    for (glat, glon), grp in df_best.groupby(["grid_lat", "grid_lon"]):
+        puc_ids = set(grp["puc_id"].astype(str))
+        sub_pairs = df_pairs[df_pairs["puc_id"].astype(str).isin(puc_ids)]
+
+        all_lons = pd.concat([grp["puc_lon"], sub_pairs["airnow_lon"]], ignore_index=True)
+        all_lats = pd.concat([grp["puc_lat"], sub_pairs["airnow_lat"]], ignore_index=True)
+
+        min_lon = round(float(all_lons.min()) - 0.3, 3)
+        max_lon = round(float(all_lons.max()) + 0.3, 3)
+        min_lat = round(float(all_lats.min()) - 0.3, 3)
+        max_lat = round(float(all_lats.max()) + 0.3, 3)
+
+        clusters.append({
+            "cluster_id": f"C_{int(glat)}_{int(glon)}",
+            "puc_count": len(grp),
+            "puc_ids": " ".join(grp["puc_id"].astype(str)),
+            "airnow_ids": " ".join(sub_pairs["airnow_id"].astype(str).unique()),
+            "bbox": f"{min_lon},{min_lat},{max_lon},{max_lat}",
+        })
+
+    cluster_path = args.out / "airnow_target_clusters.csv"
+    pd.DataFrame(clusters).sort_values("puc_count", ascending=False).to_csv(cluster_path, index=False)
+
     print(f"\n=== Matching-Ergebnis ===")
     print(f"  Gematchete PUC-Stationen (<= {args.max_dist_km} km, >= {args.min_overlap_days}d Überlappung): {len(df_best)}")
     print(f"  Davon <= 10 km zur nächsten AirNow-Station: {int((df_best['nearest_dist_km'] <= 10.0).sum())}")
     print(f"  Davon <= 25 km zur nächsten AirNow-Station: {int((df_best['nearest_dist_km'] <= 25.0).sum())}")
-    print(f"\nGespeichert:\n  - {best_path}\n  - {pairs_path}")
+    print(f"\nGespeichert:\n  - {best_path}\n  - {pairs_path}\n  - {cluster_path}")
 
 
 if __name__ == "__main__":

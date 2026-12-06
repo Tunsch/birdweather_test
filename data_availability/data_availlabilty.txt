@@ -3,3 +3,80 @@ Angedacher Zeitraum: Januar 2024 - November 2026.
 Es kann eine geographhisches Matching on PUCs und Air-Now-Stationen vorgenommen werden.
 
 Die Abfragen beziehen sich auf das CONUS-Gebiet, das ich vorläufig zur Betrachtung bestimmt habe.
+
+Was als nächstes wahrscheinlich wichtig wäre, wäre eine Analyse der Datenverfügbarkeit der Paare bzgl. Überlappung und wichtigste Monate (welche sind das?).
+Dies mit dichteren Datenpunkten vornehmnen oder erstmal mit Daten aus 2. Durchlauf und dann ggf. noch einmal für die enstehende Auswahl dichtere Daten abfragen?
+
+Verwendung
+# 1. Grobe Vorselektion (Mai–Okt täglich, Nov–Apr jeden 3. Tag)
+python birdweather_check_conus.py --start 2024-01-01 --env-vars aqi eco2 tvoc --off-step 3
+python airnow_check_conus.py --start 2024-01-01 --parameters PM25,PM10,OZONE --off-step 3
+
+# 2. Räumliches + zeitliches Matching (z. B. max. 30 km Abstand, mind. 30 Tage Überlappung)
+python match_puc_airnow.py --max-dist-km 30 --min-puc-avail 60 --min-airnow-avail 70 --min-overlap-days 30
+
+# 3. Optional: Verdichtete Prüfung (--dense) gezielt auf die gematchten PUC-IDs aus puc_airnow_best_pairs.csv
+
+Ergebnisse 1. Durchlauf (Müsste außerhalb der Hauptzeit jeder 2. und 3. Tag gewesen sein, Mai-Mai–Okt)
+
+=== AirNow CONUS-Zusammenfassung (724 Stichproben-Zeitpunkte) ===
+  Parameter 'OZONE': 125 Stationen aktiv, davon 115 mit >=80% Verfügbarkeit (aktive Spanne)
+  Parameter 'PM10': 99 Stationen aktiv, davon 90 mit >=80% Verfügbarkeit (aktive Spanne)
+  Parameter 'PM2.5': 323 Stationen aktiv, davon 311 mit >=80% Verfügbarkeit (aktive Spanne)
+
+=== BirdWeather CONUS-Zusammenfassung (10746 PUC-Stationen, 725 Tage) ===
+  Variable 'aqi': 10559 Stationen aktiv, davon 6617 mit >=80% Verfügbarkeit (aktive Spanne)
+  Variable 'eco2': 10559 Stationen aktiv, davon 6617 mit >=80% Verfügbarkeit (aktive Spanne)
+  Variable 'tvoc': 10559 Stationen aktiv, davon 6617 mit >=80% Verfügbarkeit (aktive Spanne)
+
+Starte Matching: 8207 PUC-Stationen x 379 AirNow-Stationen (Radius <= 50.0 km) ...
+
+=== Matching-Ergebnis ===
+  Gematchete PUC-Stationen (<= 50.0 km, >= 14d Überlappung): 4010
+  Davon <= 10 km zur nächsten AirNow-Station: 780
+  Davon <= 25 km zur nächsten AirNow-Station: 2370
+
+Ergebnisse 2. Durchlauf; Off-Season jeder Tag, Hauptzeit März–Okt
+FÜr Matching zu wenige Overlap-Days genutzt (14). Außerdem einfach auf PM2.5 beschränken, da vermutlich nur das ausreichend verfügbar und
+Standard in der Literatur?
+
+=== AirNow CONUS-Zusammenfassung (1067 Stichproben-Zeitpunkte) ===
+  Parameter 'OZONE': 125 Stationen aktiv, davon 99 mit >=80% Verfügbarkeit (aktive Spanne)
+  Parameter 'PM10': 99 Stationen aktiv, davon 91 mit >=80% Verfügbarkeit (aktive Spanne)
+  Parameter 'PM2.5': 323 Stationen aktiv, davon 315 mit >=80% Verfügbarkeit (aktive Spanne)
+
+=== BirdWeather CONUS-Zusammenfassung (10698 PUC-Stationen, 1067 Tage) ===
+  Variable 'aqi': 10690 Stationen aktiv, davon 6414 mit >=80% Verfügbarkeit (aktive Spanne)
+  Variable 'eco2': 10690 Stationen aktiv, davon 6414 mit >=80% Verfügbarkeit (aktive Spanne)
+  Variable 'tvoc': 10690 Stationen aktiv, davon 6412 mit >=80% Verfügbarkeit (aktive Spanne)
+
+=== Matching-Ergebnis ===
+  Gematchete PUC-Stationen (<= 50.0 km, >= 14d Überlappung): 4001
+  Davon <= 10 km zur nächsten AirNow-Station: 769
+  Davon <= 25 km zur nächsten AirNow-Station: 2349
+
+Analysiere 8104 PUC<->AirNow(PM2.5)-Kandidatenpaare (Schwelle >= 90.0% | Brut=[3, 4, 5, 6] | Feuer=[7, 8, 9, 10]) ...
+
+=== Ergebnis Saison- & Mehrjahres-Analyse (Schwelle >= 90.0%) ===
+  Bewertete PUC-Stationen mit PM2.5-Partner: 3786
+  Davon Ausweich-Nachbar (Rang > 1) optimal: 395
+  Brutzeit                : >=1 Jahr:    0 Stationen | >=2 Jahre:    0 Stationen | alle 3 Jahre:    0 Stationen
+  Feuersaison             : >=1 Jahr:    0 Stationen | >=2 Jahre:    0 Stationen | alle 3 Jahre:    0 Stationen
+  Kombiniert (Brut+Feuer) : >=1 Jahr:    0 Stationen | >=2 Jahre:    0 Stationen | alle 3 Jahre:    0 Stationen
+
+3. Durchlauf mit korrigierten Scripts
+
+--fire-months 3 4 5 6 7 8 9 10 --fire-step 1 --off-step 1
+=== AirNow CONUS-Zusammenfassung (1068 Stichproben-Zeitpunkte) ===
+  Parameter 'OZONE': 1140 Stationen aktiv, davon 908 mit >=80% Verfügbarkeit (aktive Spanne)
+  Parameter 'PM10': 478 Stationen aktiv, davon 450 mit >=80% Verfügbarkeit (aktive Spanne)
+  Parameter 'PM2.5': 1290 Stationen aktiv, davon 1254 mit >=80% Verfügbarkeit (aktive Spanne)
+
+--fire-months 3 4 5 6 7 8 9 10 --fire-step 1 --off-step 4 --morning-hours 12 12
+=== BirdWeather CONUS-Zusammenfassung (10720 PUC-Stationen, 819 Tage) ===
+  Variable 'aqi        ': 7015 Stationen aktiv, davon  957 mit >=80% Verfügbarkeit (aktive Spanne)
+  Variable 'eco2       ': 7015 Stationen aktiv, davon  957 mit >=80% Verfügbarkeit (aktive Spanne)
+  Variable 'tvoc       ': 7015 Stationen aktiv, davon  957 mit >=80% Verfügbarkeit (aktive Spanne)
+  Variable 'detections ': 10390 Stationen aktiv, davon 6610 mit >=80% Verfügbarkeit (aktive Spanne)
+
+- Wie kommt es zum extremen Unterschied der PUC-Anzahl zwischen Umweltdaten und Detections?

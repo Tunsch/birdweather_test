@@ -15,6 +15,7 @@ from pathlib import Path
 import pandas as pd
 import requests
 
+SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_API_KEY = os.getenv("AIRNOW_API_KEY", "56BAF77F-6DB0-45DC-99CC-A93BE3FF6F69")
 CONUS_BBOX = "-125.0,24.396308,-66.93457,49.384358"
 
@@ -38,9 +39,6 @@ def to_api_param_list(param_str: str) -> str:
     return ",".join(dict.fromkeys(items))
 
 
-# --------------------------------------------------------------------------
-# Stichprobenplan (UTC-Stunden-Snapshots)
-# --------------------------------------------------------------------------
 def build_sample_slots(
     start_day: date,
     end_day: date,
@@ -82,9 +80,6 @@ def build_sample_slots(
     return sorted(slots)
 
 
-# --------------------------------------------------------------------------
-# Rate-Limiter & AirNow API-Abruf
-# --------------------------------------------------------------------------
 class SlidingRateLimiter:
     def __init__(self, max_per_hour: int = 480, min_delay: float = 0.4):
         self.max_per_hour = max_per_hour
@@ -181,9 +176,6 @@ def fetch_airnow_snapshot(
     return []
 
 
-# --------------------------------------------------------------------------
-# Cache & Vorselektion
-# --------------------------------------------------------------------------
 def load_cache(cache_path: Path, bbox: str, api_parameters: str) -> dict[str, list[dict]]:
     cache = {}
     if not cache_path.exists():
@@ -212,9 +204,6 @@ def load_preselected_stations(summary_csv: Path, min_avail_pct: float) -> set[st
     return selected
 
 
-# --------------------------------------------------------------------------
-# Auswertung: Erster/Letzter Datenpunkt & Lückenanalyse je Parameter
-# --------------------------------------------------------------------------
 def analyze_airnow(
     slots: list[datetime],
     cache: dict[str, list[dict]],
@@ -237,10 +226,13 @@ def analyze_airnow(
         for rec in cache.get(s_key, []):
             cc = (rec.get("CountryCode") or "").strip().upper()
             sid = str(rec.get("StationID") or "")
-            if us_only and cc and cc != "US":
-                continue
-            if us_only and not cc and sid and not sid.startswith("840") and len(sid) >= 9:
-                continue
+            if us_only:
+                if cc and cc != "US":
+                    continue
+                # Nur kanadische (124...) und mexikanische (484...) IntlAQS-Codes ausschließen;
+                # reguläre 9-stellige US-AQS-Codes (01... bis 56...) behalten!
+                if not cc and (sid.startswith("124") or sid.startswith("484")):
+                    continue
             if allowed_station_ids and sid not in allowed_station_ids:
                 continue
 
@@ -357,38 +349,31 @@ def analyze_airnow(
     print(f"\nGespeichert:\n  - {sum_path}\n  - {gap_path}")
 
 
-# --------------------------------------------------------------------------
-# Hauptprogramm
-# --------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="CONUS Vorselektion für AirNow (PM2.5, PM10, OZONE)")
     ap.add_argument("--start", default="2024-01-01", help="Startdatum (YYYY-MM-DD, Standard: 2024-01-01)")
     ap.add_argument("--end", default=date.today().isoformat(), help="Enddatum (YYYY-MM-DD, Standard: heute)")
     ap.add_argument("--bbox", default=CONUS_BBOX, help="Bounding Box minLon,minLat,maxLon,maxLat")
-    ap.add_argument("--tiles", type=int, choices=[1, 2, 4], default=1,
-                    help="CONUS in 1, 2 oder 4 Kacheln aufteilen (Standard: 1)")
-    ap.add_argument("--parameters", default="PM25,PM10,OZONE",
-                    help="Kommagetrennte Schadstoffe (Standard: PM25,PM10,OZONE)")
-    ap.add_argument("--fire-months", nargs="+", type=int, default=[5, 6, 7, 8, 9, 10],
-                    help="Waldbrandmonate 1..12 (Standard: 5 6 7 8 9 10)")
-    ap.add_argument("--fire-step", type=int, default=1, help="Schrittweite in Tagen (Waldbrandmonate, Standard: 1)")
+    ap.add_argument("--tiles", type=int, choices=[1, 2, 4], default=1)
+    ap.add_argument("--parameters", default="PM25,PM10,OZONE", help="Kommagetrennte Schadstoffe")
+    ap.add_argument("--fire-months", nargs="+", type=int, default=[3, 4, 5, 6, 7, 8, 9, 10],
+                    help="Dichte Fokusmonate 1..12 (Standard: 3 4 5 6 7 8 9 10)")
+    ap.add_argument("--fire-step", type=int, default=1, help="Schrittweite in Tagen (Fokusmonate, Standard: 1)")
     ap.add_argument("--off-step", type=int, default=3, help="Schrittweite in Tagen (Nebensaison, Standard: 3)")
     ap.add_argument("--fire-hours", nargs="+", type=int, default=[14],
-                    help="UTC-Stunde(n) in Waldbrandmonaten (Standard: 14 = 07:00 PDT)")
+                    help="UTC-Stunde(n) in Fokusmonaten (Standard: 14 = 07:00 PDT / 10:00 EDT)")
     ap.add_argument("--off-hours", nargs="+", type=int, default=[14],
                     help="UTC-Stunde(n) in Nebensaison (Standard: 14)")
-    ap.add_argument("--dense", action="store_true", help="Verdichteter Lauf (entspricht --density-factor 2)")
-    ap.add_argument("--density-factor", type=int, default=1, help="Verdichtungsfaktor (z. B. 2)")
+    ap.add_argument("--dense", action="store_true", help="Verdichteter Lauf (--density-factor 2)")
+    ap.add_argument("--density-factor", type=int, default=1)
     ap.add_argument("--station-ids", nargs="+", help="Nur diese StationIDs/AQS-Codes auswerten")
     ap.add_argument("--from-summary", type=Path, help="Vorselektion aus Summary-CSV laden")
-    ap.add_argument("--min-avail", type=float, default=50.0,
-                    help="Mindestverfügbarkeit (%%) bei --from-summary (Standard: 50.0)")
-    ap.add_argument("--include-non-us", action="store_true", help="Auch Grenzstationen in Kanada/Mexiko behalten")
-    ap.add_argument("--max-calls-per-hour", type=int, default=480, help="Rate-Limit Puffer (Standard: 480/Std.)")
-    ap.add_argument("--stop-after", type=int, default=0,
-                    help="Optional: Nach N API-Calls sauber beenden (0 = durchlaufen)")
-    ap.add_argument("--api-key", default=DEFAULT_API_KEY, help="AirNow API Key")
-    ap.add_argument("--out", default="airnow_conus_check", help="Ausgabeordner")
+    ap.add_argument("--min-avail", type=float, default=50.0)
+    ap.add_argument("--include-non-us", action="store_true")
+    ap.add_argument("--max-calls-per-hour", type=int, default=480)
+    ap.add_argument("--stop-after", type=int, default=0)
+    ap.add_argument("--api-key", default=DEFAULT_API_KEY)
+    ap.add_argument("--out", type=Path, default=SCRIPT_DIR / "airnow_conus_check")
     ap.add_argument("--fresh", action="store_true", help="Cache löschen")
     args = ap.parse_args()
 
@@ -405,7 +390,7 @@ def main():
     now_utc = datetime.now(timezone.utc)
     slots = [s for s in slots if s <= now_utc]
 
-    out_dir = Path(args.out)
+    out_dir = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_path = out_dir / "airnow_conus_cache.jsonl"
     if args.fresh and cache_path.exists():
