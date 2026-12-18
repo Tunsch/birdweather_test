@@ -5,6 +5,7 @@ Es kann eine geographhisches Matching on PUCs und Air-Now-Stationen vorgenommen 
 Die Abfragen beziehen sich auf das CONUS-Gebiet, das ich vorläufig zur Betrachtung bestimmt habe.
 
 Was als nächstes wahrscheinlich wichtig wäre, wäre eine Analyse der Datenverfügbarkeit der Paare bzgl. Überlappung und wichtigste Monate (welche sind das?).
+Welches Maß an Überlappung visiere ich realistisch an und mit welchen Argumenten filtere ich danach sinnvoll?
 Dies mit dichteren Datenpunkten vornehmnen oder erstmal mit Daten aus 2. Durchlauf und dann ggf. noch einmal für die enstehende Auswahl dichtere Daten abfragen?
 
 Verwendung
@@ -72,11 +73,80 @@ Analysiere 8104 PUC<->AirNow(PM2.5)-Kandidatenpaare (Schwelle >= 90.0% | Brut=[3
   Parameter 'PM10': 478 Stationen aktiv, davon 450 mit >=80% Verfügbarkeit (aktive Spanne)
   Parameter 'PM2.5': 1290 Stationen aktiv, davon 1254 mit >=80% Verfügbarkeit (aktive Spanne)
 
---fire-months 3 4 5 6 7 8 9 10 --fire-step 1 --off-step 4 --morning-hours 12 12
-=== BirdWeather CONUS-Zusammenfassung (10720 PUC-Stationen, 819 Tage) ===
-  Variable 'aqi        ': 7015 Stationen aktiv, davon  957 mit >=80% Verfügbarkeit (aktive Spanne)
-  Variable 'eco2       ': 7015 Stationen aktiv, davon  957 mit >=80% Verfügbarkeit (aktive Spanne)
-  Variable 'tvoc       ': 7015 Stationen aktiv, davon  957 mit >=80% Verfügbarkeit (aktive Spanne)
-  Variable 'detections ': 10390 Stationen aktiv, davon 6610 mit >=80% Verfügbarkeit (aktive Spanne)
+--fire-months 3 4 5 6 7 8 9 10  --fire-step 1  --off-step 4 --morning-hours 12 13 --airnow-summary airnow_conus_check/airnow_conus_stations_summary.csv  --max-dist-km 50 --workers 6 --fresh
+=== BirdWeather CONUS-Zusammenfassung (10016 PUC-Stationen, 819 Tage) ===
+  Variable 'aqi        ': 9139 Stationen aktiv, davon 5941 mit >=80% Verfügbarkeit (aktive Spanne)
+  Variable 'eco2       ': 9139 Stationen aktiv, davon 5941 mit >=80% Verfügbarkeit (aktive Spanne)
+  Variable 'tvoc       ': 9138 Stationen aktiv, davon 5938 mit >=80% Verfügbarkeit (aktive Spanne)
+  Variable 'detections ': 9697 Stationen aktiv, davon 6192 mit >=80% Verfügbarkeit (aktive Spanne)
 
-- Wie kommt es zum extremen Unterschied der PUC-Anzahl zwischen Umweltdaten und Detections?
+- Wie kommt es zum extremen Unterschied der PUC-Anzahl zwischen Umweltdaten und Detections? Lag an der falschen morning hours Auswahl (korrigiert)
+
+--max-dist-km 50 --min-puc-avail 50 --min-airnow-avail 50
+=== Matching-Ergebnis ===
+  Gematchete PUC-Stationen (<= 50.0 km, >= 14d Überlappung): 6594
+  Davon <= 10 km zur nächsten AirNow-Station: 2657
+  Davon <= 25 km zur nächsten AirNow-Station: 5396
+
+--win-filter utc_12_13 --min-year-avail 90 --min-checked-days 15
+Analysiere 19180 PUC<->AirNow(PM2.5)-Kandidatenpaare (Schwelle >= 90.0% | Brut=[3, 4, 5, 6] | Feuer=[7, 8, 9, 10]) ...
+
+=== Ergebnis Saison- & Mehrjahres-Analyse (Schwelle >= 90.0%) ===
+  Bewertete PUC-Stationen mit PM2.5-Partner: 6263
+  Davon Ausweich-Nachbar (Rang > 1) optimal: 3514
+  Brutzeit                : >=1 Jahr: 2534 Stationen | >=2 Jahre:  326 Stationen | alle 3 Jahre:   20 Stationen
+  Feuersaison             : >=1 Jahr: 3224 Stationen | >=2 Jahre:  748 Stationen | alle 3 Jahre:   53 Stationen
+  Kombiniert (Brut+Feuer) : >=1 Jahr: 2236 Stationen | >=2 Jahre:  314 Stationen | alle 3 Jahre:   19 Stationen
+
+  ===============================================================================================
+1. EINZELJAHR-VERGLEICH aus pair_season_1plus_yrs.csv (Gesamt: 3728 Stationen)
+===============================================================================================
+                  Block Jahr  Stationen  Anteil_1plus_pct  Median_Joint_pct  Median_PUC_pct  Median_AirNow_pct  Median_Dist_km  Bundesstaaten  Anteil_Rang1_pct
+               Brutzeit 2024         88               2.4              98.0            98.8              100.0            23.3             27              37.5
+               Brutzeit 2025        441              11.8              95.9            96.7              100.0            22.2             44              32.9
+               Brutzeit 2026       2351              63.1              98.4           100.0              100.0            20.6             48              33.8
+            Feuersaison 2024        119               3.2              95.1            96.7               99.2            20.4             32              39.5
+            Feuersaison 2025       1106              29.7              98.4           100.0              100.0            22.2             47              32.3
+            Feuersaison 2026       2800              75.1              98.4            99.2              100.0            20.1             49              36.6
+Kombiniert (Brut+Feuer) 2024         47               1.3              95.1             NaN                NaN            22.3             24              40.4
+Kombiniert (Brut+Feuer) 2025        460              12.3              96.1             NaN                NaN            22.7             46              32.4
+Kombiniert (Brut+Feuer) 2026       2062              55.3              97.1             NaN                NaN            20.4             48              34.2
+
+===============================================================================================
+2. JAHRESKOMBINATIONEN aus pair_season_multiyear_2plus_yrs.csv (Gesamt: 850 Stationen)
+   Hinweis: 'Nutzbar_Stationen' enthält auch die 3-Jahres-Stationen (Teilmenge).
+===============================================================================================
+                  Block    Kombination  Nutzbar_Stationen  Davon_Exakt_Kombi  Median_Joint_pct  Median_Dist_km  Bundesstaaten  Anteil_Rang1_pct
+               Brutzeit      2024+2025                 26                  6              97.2            21.0             17              42.3
+               Brutzeit      2024+2026                 32                 12              97.6            25.8             19              25.0
+               Brutzeit      2025+2026                308                288              97.1            22.3             42              32.1
+               Brutzeit 2024+2025+2026                 20                 20              97.5            23.9             15              35.0
+            Feuersaison      2024+2025                 77                 24              96.8            18.6             30              37.7
+            Feuersaison      2024+2026                 64                 11              96.3            18.5             28              35.9
+            Feuersaison      2025+2026                713                660              98.0            21.4             44              31.3
+            Feuersaison 2024+2025+2026                 53                 53              96.8            17.6             25              37.7
+Kombiniert (Brut+Feuer)      2024+2025                 25                  6              96.3            19.9             17              32.0
+Kombiniert (Brut+Feuer)      2024+2026                 21                  2              95.8            15.5             15              33.3
+Kombiniert (Brut+Feuer)      2025+2026                306                287              96.6            22.7             39              28.4
+Kombiniert (Brut+Feuer) 2024+2025+2026                 19                 19              95.8            15.5             15              31.6
+
+===============================================================================================
+3. SCHWELLENWERT-SENSITIVITÄT (wie viele Stationen aus 1plus wären bei 85% / 80% nutzbar?)
+===============================================================================================
+                  Block  Schwelle_pct  2024+2025  2024+2026  2025+2026  2024+2025+2026
+               Brutzeit          90.0         26         32        308              20
+               Brutzeit          85.0         39         42        403              27
+               Brutzeit          80.0         61         58        477              43
+            Feuersaison          90.0         77         64        713              53
+            Feuersaison          85.0         97         78        809              65
+            Feuersaison          80.0        126         99        897              88
+Kombiniert (Brut+Feuer)          90.0         25         21        306              19
+Kombiniert (Brut+Feuer)          85.0         44         33        434              28
+Kombiniert (Brut+Feuer)          80.0         79         67        692              58
+
+Zwischenfazit:
+- Für die Kombination von Jahren bieten sich hinsichtlich der Datenverfügbarkeit eigenlich nur 2025+2026 an.
+  Eine Betrachtung aller drei Jahre, macht nur bei bestimmen Argumenten für die PUCs oder Prio der Dauer Sinn.
+  Als Einzeljahr hat 2026 am meisten zu bieten.
+  Das liegt daran, dass ab 2025 enorm PUCs dazugekommen sind.
+- Obwohl nur eine Minderheit der PUCs mit dem nächsten AQM gepaired werden, liegt die Mediandistanz bei 15,5 bis 23,9 km.

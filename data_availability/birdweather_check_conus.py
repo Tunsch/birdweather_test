@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-CONUS-Vorselektion für BirdWeather-PUC-Stationen (2024 bis heute):
-- Prüft im US-Morgenfenster (Standard: 12:00Z–16:00Z = 05:00–09:00 PDT / 08:00–12:00 EDT)
-- Erfasst aqi, eco2, tvoc (über first: 10 Messpunkte) sowie tägliche detections
-- Nutzt automatische Schema-Erkennung und Betriebsspannen-Vorfilter
+Schnelle CONUS-Vorselektion für BirdWeather-PUC-Stationen (2024 bis heute):
+- 1h-Morgenfenster (Standard: 14:00–15:00 UTC) inkl. Schutz vor 0-Minuten-Fenstern
+- Optionaler räumlicher Vorfilter gegen AirNow-Stationen (--airnow-summary)
+- GraphQL-Alias-Chunking (--max-aliases 250) & first: 3 für hohe Abfragegeschwindigkeit
 """
 import argparse
 import csv
 import json
+import math
 import sys
 import time
 import urllib.error
@@ -56,19 +57,26 @@ query StationsAll($after: String) {
 """
 
 
+def resolve_input_path(path: Path) -> Path:
+    if path.exists():
+        return path
+    cand = SCRIPT_DIR / path
+    return cand if cand.exists() else path
+
+
 def gql(query: str, variables: dict | None = None, retries: int = 3, allow_partial: bool = False) -> dict:
     payload = json.dumps({"query": query, "variables": variables or {}}).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "birdweather-conus-check/2.0",
+        "User-Agent": "birdweather-conus-check/2.1",
     }
 
     last_err: Exception | None = None
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(GRAPHQL_URL, data=payload, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=35) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
 
             if body.get("errors"):
@@ -83,13 +91,13 @@ def gql(query: str, variables: dict | None = None, retries: int = 3, allow_parti
         except urllib.error.HTTPError as e:
             last_err = e
             if e.code in (429, 500, 502, 503, 504) and attempt < retries:
-                time.sleep(1.5 * (2 ** attempt))
+                time.sleep(1.0 * (2 ** attempt))
                 continue
             raise
         except Exception as e:
             last_err = e
             if attempt < retries:
-                time.sleep(1.0 * (2 ** attempt))
+                time.sleep(0.8 * (2 ** attempt))
                 continue
             raise
     raise RuntimeError(f"GraphQL-Anfrage fehlgeschlagen: {last_err}")
@@ -141,6 +149,55 @@ def fetch_conus_stations() -> list[dict]:
             continue
         stations.append(s)
     return stations
+
+
+def filter_stations_near_airnow(stations: list[dict], airnow_csv: Path, max_dist_km: float) -> list[dict]:
+    """Filtert PUCs vorab auf Stationen im Suchradius einer aktiven AirNow-Station."""
+    airnow_coords: list[tuple[float, float]] = []
+    seen_ids = set()
+    with open(airnow_csv, encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            sid = str(row.get("StationID") or "")
+            if sid in seen_ids:
+                continue
+            try:
+                lat = float(row["Lat"])
+                lon = float(row["Lon"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            seen_ids.add(sid)
+            airnow_coords.append((lat, lon))
+
+    if not airnow_coords:
+        return stations
+
+    r_earth = 6371.0088
+    max_deg_lat = max_dist_km / 111.0
+    kept = []
+
+    for s in stations:
+        c = s.get("coords") or {}
+        lat1 = float(c["lat"])
+        lon1 = float(c["lon"] if c.get("lon") is not None else c["lng"])
+        max_deg_lon = max_dist_km / (111.0 * max(0.1, math.cos(math.radians(lat1))))
+        phi1 = math.radians(lat1)
+        lam1 = math.radians(lon1)
+
+        is_near = False
+        for lat2, lon2 in airnow_coords:
+            if abs(lat1 - lat2) > max_deg_lat or abs(lon1 - lon2) > max_deg_lon:
+                continue
+            dphi = math.radians(lat2) - phi1
+            dlam = math.radians(lon2) - lam1
+            a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(math.radians(lat2)) * (math.sin(dlam / 2.0) ** 2)
+            dist = 2.0 * r_earth * math.asin(min(1.0, math.sqrt(a)))
+            if dist <= max_dist_km:
+                is_near = True
+                break
+        if is_near:
+            kept.append(s)
+
+    return kept
 
 
 def _unwrap_type_name(type_obj: dict | None) -> str | None:
@@ -260,12 +317,12 @@ def parse_iso_date(ts: str | None) -> date | None:
         return None
 
 
-def make_period(day: date, morning_hours: tuple[int, int] | None, inclusive: bool) -> tuple[str, str]:
-    if morning_hours is not None:
-        h_start, h_end = morning_hours
+def make_period(day: date, win_spec: tuple[int, int, int, int] | None, inclusive: bool) -> tuple[str, str]:
+    if win_spec is not None:
+        h1, m1, h2, m2 = win_spec
         return (
-            f"{day.isoformat()}T{h_start:02d}:00:00Z",
-            f"{day.isoformat()}T{h_end:02d}:00:00Z",
+            f"{day.isoformat()}T{h1:02d}:{m1:02d}:00Z",
+            f"{day.isoformat()}T{h2:02d}:{m2:02d}:00Z",
         )
     to = day if inclusive else day + timedelta(days=1)
     return day.isoformat(), to.isoformat()
@@ -301,7 +358,14 @@ def detect_to_inclusive(stations: list[dict], probes: int = 5) -> bool | None:
     return False if tested else None
 
 
-def build_query(batch, schema_info: dict, morning_hours: tuple[int, int] | None, inclusive: bool) -> str:
+def build_query(
+    batch,
+    schema_info: dict,
+    win_spec: tuple[int, int, int, int] | None,
+    inclusive: bool,
+    with_detections: bool,
+    first_n: int,
+) -> str:
     mode = schema_info["mode"]
     gql_fields = sorted(set(schema_info["field_map"].values()))
     if mode == "nodes" and gql_fields:
@@ -315,10 +379,11 @@ def build_query(batch, schema_info: dict, morning_hours: tuple[int, int] | None,
     for i, (s, dates) in enumerate(batch):
         sens, dets = [], []
         for j, d in enumerate(dates):
-            f, t = make_period(d, morning_hours, inclusive)
+            f, t = make_period(d, win_spec, inclusive)
             per = f'{{from: "{f}", to: "{t}"}}'
-            sens.append(f"env_{j}: environmentHistory(period: {per}, first: 10) {{ {sub_selection} }}")
-            dets.append(f"det_{j}: counts(period: {per}) {{ detections }}")
+            sens.append(f"env_{j}: environmentHistory(period: {per}, first: {first_n}) {{ {sub_selection} }}")
+            if with_detections:
+                dets.append(f"det_{j}: counts(period: {per}) {{ detections }}")
         parts.append(
             f"s{i}: station(id: {json.dumps(str(s['id']))}) "
             f"{{ sensors {{ {' '.join(sens)} }} {' '.join(dets)} }}"
@@ -326,11 +391,18 @@ def build_query(batch, schema_info: dict, morning_hours: tuple[int, int] | None,
     return "query { " + " ".join(parts) + " }"
 
 
-def run_batch(batch, schema_info: dict, morning_hours: tuple[int, int] | None, inclusive: bool):
+def run_batch(
+    batch,
+    schema_info: dict,
+    win_spec: tuple[int, int, int, int] | None,
+    inclusive: bool,
+    with_detections: bool,
+    first_n: int,
+):
     mode = schema_info["mode"]
     field_map = schema_info["field_map"]
     try:
-        data = gql(build_query(batch, schema_info, morning_hours, inclusive), {}, retries=2)
+        data = gql(build_query(batch, schema_info, win_spec, inclusive, with_detections, first_n), {}, retries=2)
         results = []
         for i, (s, dates) in enumerate(batch):
             st = data.get(f"s{i}")
@@ -340,12 +412,9 @@ def run_batch(batch, schema_info: dict, morning_hours: tuple[int, int] | None, i
             for j, d in enumerate(dates):
                 hist = sens.get(f"env_{j}") or {}
                 total = hist.get("totalCount") or 0
-                det_count = (st.get(f"det_{j}") or {}).get("detections") or 0
-                rec = {
-                    "environment": total,
-                    "env_total_count": total,
-                    "detections": det_count,
-                }
+                rec = {"environment": total}
+                if with_detections:
+                    rec["detections"] = (st.get(f"det_{j}") or {}).get("detections") or 0
 
                 if mode == "nodes":
                     nodes = hist.get("nodes") or []
@@ -360,12 +429,54 @@ def run_batch(batch, schema_info: dict, morning_hours: tuple[int, int] | None, i
                 results.append((str(s["id"]), d, rec))
         return results, []
     except Exception as e:
-        if len(batch) == 1:
-            return [], [(str(batch[0][0]["id"]), str(e)[:200])]
-        mid = len(batch) // 2
-        r1, f1 = run_batch(batch[:mid], schema_info, morning_hours, inclusive)
-        r2, f2 = run_batch(batch[mid:], schema_info, morning_hours, inclusive)
-        return r1 + r2, f1 + f2
+        # Erst bei mehreren Items im Batch halbieren, danach den Tages-Slice einer Einzelstation halbieren
+        if len(batch) > 1:
+            mid = len(batch) // 2
+            r1, f1 = run_batch(batch[:mid], schema_info, win_spec, inclusive, with_detections, first_n)
+            r2, f2 = run_batch(batch[mid:], schema_info, win_spec, inclusive, with_detections, first_n)
+            return r1 + r2, f1 + f2
+
+        s, dates = batch[0]
+        if len(dates) > 1:
+            mid_d = len(dates) // 2
+            r1, f1 = run_batch([(s, dates[:mid_d])], schema_info, win_spec, inclusive, with_detections, first_n)
+            r2, f2 = run_batch([(s, dates[mid_d:])], schema_info, win_spec, inclusive, with_detections, first_n)
+            return r1 + r2, f1 + f2
+
+        return [], [(str(s["id"]), str(e)[:200])]
+
+
+def build_alias_bounded_batches(
+    pending: list[tuple[dict, list[date]]],
+    max_aliases_per_req: int,
+    aliases_per_day: int,
+) -> list[list[tuple[dict, list[date]]]]:
+    """
+    Zerlegt lange Tageslisten in kompakte Slices und bündelt mehrere kurze Slices,
+    sodass kein GraphQL-Request mehr als `max_aliases_per_req` Aliase enthält.
+    """
+    max_days_slice = max(1, max_aliases_per_req // max(1, aliases_per_day))
+    slices: list[tuple[dict, list[date]]] = []
+    for s, d_list in pending:
+        for i in range(0, len(d_list), max_days_slice):
+            slices.append((s, d_list[i : i + max_days_slice]))
+
+    batches: list[list[tuple[dict, list[date]]]] = []
+    cur_batch: list[tuple[dict, list[date]]] = []
+    cur_aliases = 0
+
+    for item in slices:
+        item_aliases = len(item[1]) * aliases_per_day
+        if cur_batch and (cur_aliases + item_aliases) > max_aliases_per_req:
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_aliases = 0
+        cur_batch.append(item)
+        cur_aliases += item_aliases
+
+    if cur_batch:
+        batches.append(cur_batch)
+    return batches
 
 
 def load_cache(path: Path, win: str) -> dict:
@@ -400,13 +511,14 @@ def analyze_and_report(
     dates: list[date],
     cache: dict,
     report_vars: list[str],
+    with_detections: bool,
     fire_months: set[int],
     fire_step: int,
     off_step: int,
     out: Path,
 ):
     keys = [d.isoformat() for d in dates]
-    all_vars = list(dict.fromkeys(list(report_vars) + ["detections"]))
+    all_vars = list(dict.fromkeys(list(report_vars) + (["detections"] if with_detections else [])))
     summary_rows = []
     gap_rows = []
 
@@ -530,28 +642,39 @@ def analyze_and_report(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="CONUS Vorselektion für BirdWeather PUC (US-Morgenfenster)")
+    ap = argparse.ArgumentParser(description="Schnelle CONUS-Vorselektion für BirdWeather PUC (1h-Morgenfenster)")
     ap.add_argument("--start", default="2024-01-01", help="Startdatum (YYYY-MM-DD, Standard: 2024-01-01)")
     ap.add_argument("--end", default=date.today().isoformat(), help="Enddatum (YYYY-MM-DD, Standard: heute)")
     ap.add_argument("--fire-months", nargs="+", type=int, default=[3, 4, 5, 6, 7, 8, 9, 10],
                     help="Dichte Monate 1..12 (Standard: 3 4 5 6 7 8 9 10)")
-    ap.add_argument("--fire-step", type=int, default=3, help="Schrittweite in Tagen (dichte Monate, Standard: 3)")
-    ap.add_argument("--off-step", type=int, default=7, help="Schrittweite in Tagen (Nebensaison, Standard: 7)")
+    ap.add_argument("--fire-step", type=int, default=1, help="Schrittweite in Tagen (dichte Monate, Standard: 1)")
+    ap.add_argument("--off-step", type=int, default=4, help="Schrittweite in Tagen (Nebensaison, Standard: 4)")
     ap.add_argument("--dense", action="store_true", help="Verdichteter Lauf (--density-factor 2)")
     ap.add_argument("--density-factor", type=int, default=1)
-    ap.add_argument("--morning-hours", nargs=2, type=int, default=[12, 16], metavar=("START_UTC", "END_UTC"),
-                    help="UTC-Stundenfenster für US-Morgen (Standard: 12 16)")
+    ap.add_argument("--morning-hours", nargs=2, type=int, default=[14, 15], metavar=("START_UTC", "END_UTC"),
+                    help="UTC-Stundenfenster für US-Morgen (Standard: 14 15 = 1h-Fenster 14:00–15:00 UTC)")
+    ap.add_argument("--window-minutes", type=int, default=None,
+                    help="Optional: Kürzere Fensterdauer in Minuten ab START_UTC (z. B. 30 -> 14:00–14:30 UTC)")
     ap.add_argument("--full-day", action="store_true", help="Gesamten UTC-Tag statt Morgenfenster abfragen")
     ap.add_argument("--env-vars", nargs="+", default=DEFAULT_ENV_VARS,
                     help="Gewünschte Environment-Felder (Standard: aqi eco2 tvoc)")
+    ap.add_argument("--no-detections", action="store_true",
+                    help="Detections nicht abfragen (halbiert GraphQL-Aliase und beschleunigt den Lauf)")
+    ap.add_argument("--first-n", type=int, default=3,
+                    help="Max. geprüfte Umwelt-Datensätze pro Fenster (Standard: 3)")
+    ap.add_argument("--airnow-summary", type=Path, default=None,
+                    help="Optional: AirNow-Summary-CSV zur räumlichen Vorfilterung (spart ~60%% Requests)")
+    ap.add_argument("--max-dist-km", type=float, default=50.0,
+                    help="Suchradius in km für --airnow-summary (Standard: 50.0)")
     ap.add_argument("--include-inactive", action="store_true")
     ap.add_argument("--span-buffer-days", type=int, default=30,
                     help="Puffer in Tagen um [earliestDetectionAt, latestDetectionAt] (Standard: 30, -1 = aus)")
     ap.add_argument("--station-ids", nargs="+", help="Nur diese Stations-IDs prüfen")
     ap.add_argument("--from-summary", type=Path, help="Vorselektion aus Summary-CSV laden")
     ap.add_argument("--min-avail", type=float, default=50.0)
-    ap.add_argument("--batch", type=int, default=8, help="Stationen pro GraphQL-Request (Standard: 8)")
-    ap.add_argument("--workers", type=int, default=3, help="Parallele Requests (Standard: 3)")
+    ap.add_argument("--max-aliases", type=int, default=250,
+                    help="Max. GraphQL-Aliase pro Request (Standard: 250; verhindert Server-Timeouts)")
+    ap.add_argument("--workers", type=int, default=6, help="Parallele Requests (Standard: 6)")
     ap.add_argument("--to-inclusive", choices=["auto", "yes", "no"], default="auto")
     ap.add_argument("--out", type=Path, default=SCRIPT_DIR / "birdweather_conus_check")
     ap.add_argument("--fresh", action="store_true", help="Cache löschen und neu starten")
@@ -561,22 +684,34 @@ def main():
     start_day = date.fromisoformat(args.start)
     end_day = min(date.fromisoformat(args.end), date.today())
     fire_months = set(args.fire_months)
+    with_detections = not args.no_detections
 
     if args.full_day:
-        morning_hours = None
+        win_spec = None
+        win_desc = "Ganztag"
     else:
         h_start, h_end = int(args.morning_hours[0]), int(args.morning_hours[1])
-        if h_end <= h_start:
-            raise SystemExit(
-                f"Ungültiges Zeitfenster --morning-hours {h_start} {h_end}: "
-                f"END_UTC muss größer als START_UTC sein (z. B. --morning-hours 13 15)."
-            )
-        morning_hours = (h_start, h_end)
+        if args.window_minutes is not None:
+            if args.window_minutes < 5 or args.window_minutes > 240:
+                raise SystemExit("--window-minutes muss zwischen 5 und 240 Minuten liegen.")
+            total_end_min = h_start * 60 + args.window_minutes
+            end_h, end_m = divmod(total_end_min, 60)
+            if end_h >= 24:
+                raise SystemExit("Zeitfenster überschreitet 24:00 UTC.")
+            win_spec = (h_start, 0, end_h, end_m)
+            win_desc = f"{h_start:02d}:00–{end_h:02d}:{end_m:02d} UTC ({args.window_minutes} Min.)"
+        else:
+            if h_end <= h_start:
+                raise SystemExit(
+                    f"Ungültiges Zeitfenster --morning-hours {h_start} {h_end}: "
+                    f"END_UTC muss größer als START_UTC sein (z. B. --morning-hours 14 15)."
+                )
+            win_spec = (h_start, 0, h_end, 0)
+            win_desc = f"{h_start:02d}:00–{h_end:02d}:00 UTC ({h_end - h_start}h)"
 
     dates = build_sample_dates(start_day, end_day, fire_months, args.fire_step, args.off_step, factor)
     eff_fire_step = max(1, round(args.fire_step / factor))
     eff_off_step = max(1, round(args.off_step / factor))
-    win_desc = "Ganztag" if morning_hours is None else f"{morning_hours[0]:02d}:00–{morning_hours[1]:02d} UTC"
     print(f"Stichprobenplan: {len(dates)} Tage ({start_day} bis {end_day}, Fenster={win_desc}, "
           f"Dichte Monate={eff_fire_step}d, Nebensaison={eff_off_step}d, Faktor={factor}x)")
 
@@ -591,7 +726,7 @@ def main():
 
     allowed_ids = set(args.station_ids or [])
     if args.from_summary:
-        allowed_ids |= load_preselected_ids(args.from_summary, args.min_avail)
+        allowed_ids |= load_preselected_ids(resolve_input_path(args.from_summary), args.min_avail)
 
     stations = []
     for s in all_conus:
@@ -606,14 +741,23 @@ def main():
                 continue
         stations.append(s)
 
+    if args.airnow_summary and not allowed_ids:
+        an_path = resolve_input_path(args.airnow_summary)
+        if not an_path.exists():
+            raise SystemExit(f"AirNow-Summary nicht gefunden: {an_path}")
+        before_geo = len(stations)
+        stations = filter_stations_near_airnow(stations, an_path, args.max_dist_km)
+        print(f"  Räumlicher AirNow-Vorfilter (<= {args.max_dist_km} km): {before_geo} -> {len(stations)} PUC-Stationen")
+
     stations.sort(key=lambda s: str(s["id"]))
-    print(f"  {len(all_conus)} CONUS PUC-Stationen gesamt -> {len(stations)} aktiv im Prüfzeitraum")
+    print(f"  {len(all_conus)} CONUS PUC-Stationen gesamt -> {len(stations)} im Prüfscope")
     if not stations:
         sys.exit("Keine passenden Stationen gefunden.")
 
-    if morning_hours is not None:
+    if win_spec is not None:
         inc = False
-        win = f"utc_{morning_hours[0]:02d}_{morning_hours[1]:02d}"
+        h1, m1, h2, m2 = win_spec
+        win = f"utc_{h1:02d}{m1:02d}_{h2:02d}{m2:02d}" if (m1 or m2) else f"utc_{h1:02d}_{h2:02d}"
     else:
         if args.to_inclusive == "auto":
             inc = detect_to_inclusive(stations)
@@ -629,7 +773,7 @@ def main():
     else:
         report_vars = list(schema_info["field_map"].keys())
 
-    needed_cache_keys = list(dict.fromkeys(report_vars + ["detections"]))
+    needed_cache_keys = list(dict.fromkeys(report_vars + (["detections"] if with_detections else [])))
     cache = load_cache(cache_path, win)
     pending = []
     skipped_outside_span = 0
@@ -654,18 +798,22 @@ def main():
             pending.append((s, missing))
 
     total_queries = sum(len(m) for _, m in pending)
-    print(f"  {len(stations) - len(pending)} Stationen bereits im Cache, {len(pending)} offen "
-          f"({total_queries:,} Tagesabfragen, {skipped_outside_span:,} außerhalb Betriebsspanne übersprungen)")
+    aliases_per_day = 2 if with_detections else 1
+    batches = build_alias_bounded_batches(pending, args.max_aliases, aliases_per_day)
 
-    avg_days = max(1, total_queries // max(1, len(pending)))
-    effective_batch = min(args.batch, max(1, 1400 // avg_days))
-    batches = [pending[i : i + effective_batch] for i in range(0, len(pending), effective_batch)]
+    print(f"  {len(stations) - len(pending)} Stationen bereits im Cache, {len(pending)} offen "
+          f"({total_queries:,} Tagesabfragen in {len(batches)} kompakten Requests, "
+          f"{skipped_outside_span:,} außerhalb Betriebsspanne übersprungen)")
+
     failures, t0 = [], time.time()
 
     if batches:
         cache_f = open(cache_path, "a", encoding="utf-8")
         ex = ThreadPoolExecutor(max_workers=args.workers)
-        futures = [ex.submit(run_batch, b, schema_info, morning_hours, inc) for b in batches]
+        futures = [
+            ex.submit(run_batch, b, schema_info, win_spec, inc, with_detections, args.first_n)
+            for b in batches
+        ]
         try:
             for n, f in enumerate(as_completed(futures), 1):
                 results, fails = f.result()
@@ -675,8 +823,11 @@ def main():
                     cache_f.write(json.dumps({"sid": sid, "date": d.isoformat(), "win": win, "counts": cache[key]}) + "\n")
                 cache_f.flush()
                 failures += fails
-                if n % 10 == 0 or n == len(futures):
-                    print(f"  [{n}/{len(futures)}] Batches fertig, {len(failures)} Fehler, {(time.time() - t0)/60:.1f} min")
+                if n % 25 == 0 or n == len(futures):
+                    elapsed = (time.time() - t0) / 60.0
+                    eta = (elapsed / n) * (len(futures) - n)
+                    print(f"  [{n}/{len(futures)}] Requests fertig, {len(failures)} Fehler, "
+                          f"{elapsed:.1f} min vergangen (ETA ~{eta:.1f} min)")
             ex.shutdown()
         except KeyboardInterrupt:
             print("\nAbbruch erkannt – speichere bisherigen Fortschritt und erstelle Auswertung ...")
@@ -685,7 +836,7 @@ def main():
             cache_f.close()
 
     analyze_and_report(
-        stations, dates, cache, report_vars,
+        stations, dates, cache, report_vars, with_detections,
         fire_months, eff_fire_step, eff_off_step, out
     )
 

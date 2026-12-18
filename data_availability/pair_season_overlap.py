@@ -283,6 +283,8 @@ def main():
             rec[f"fire_{y}_puc_pct"] = res_fire["per_year_puc_pct"][y]
             rec[f"fire_{y}_airnow_pct"] = res_fire["per_year_airnow_pct"][y]
             rec[f"comb_{y}_pct"] = res_comb["per_year_pct"][y]
+            rec[f"comb_{y}_puc_pct"] = res_comb["per_year_puc_pct"][y]
+            rec[f"comb_{y}_airnow_pct"] = res_comb["per_year_airnow_pct"][y]
 
         all_pair_rows.append(rec)
 
